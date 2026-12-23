@@ -24,14 +24,20 @@
 //    ./Three-Spot --host                 open a table other people can join
 //    ./Three-Spot --join 192.168.1.20    join a table (add :port if it is not 5253)
 //    ./Three-Spot --name Olga --port 5253 --size 1600x900 --fullscreen
+//    ./Three-Spot --solo --pass 2        pass 0, 1 or 2 cards to your partner each hand
 //    ./Three-Spot --selftest             check rules, computer players and networking
 //
 //  Playing over the internet: the host forwards TCP port 5253 on their router
 //  and gives the others their public address. On a home network, tables show up
 //  in the Join screen by themselves. Traffic is not encrypted.
 //
-//  The rules follow the common 32-card game. Minimum bid, the 62-point rule and
-//  the "bid to go out" rule can be changed before each game.
+//  The rules follow the common 32-card game. Minimum bid, the number of
+//  cards partners pass each other, the 62-point rule and the "bid to go out"
+//  rule can be changed before each game.
+//
+//  Passing: after the deal and before the bidding, everyone gives 0, 1 or 2 cards
+//  face down to their partner. All four choose at the same time, and nobody sees
+//  what they were given until everyone has passed.
 //
 //  Type: outlines of Zilla Slab SemiBold (Copyright 2017 The Mozilla Foundation)
 //  and Fira Sans Medium (Copyright 2012-2016 The Mozilla Foundation and
@@ -156,13 +162,15 @@ static bool beats(int a, int b, int trump) {          // does a, played later, b
     return suitOf(a) == trump;
 }
 
+static const int PASS_MAX = 2;
 struct Rules {
     u8   minBid = 6;      // 5, 6 or 7
+    u8   pass = 0;        // cards given face down to your partner before the bidding: 0, 1 or 2
     bool sixtyTwo = true;   // a made no-trump bid moves the target from 52 to 62
     bool bidToGoOut = true;  // within 7 of the target, only the bidding side can add points
 };
 
-enum Phase : u8 { PH_LOBBY, PH_BID, PH_TRUMP, PH_PLAY, PH_TRICK, PH_HAND, PH_OVER };
+enum Phase : u8 { PH_LOBBY, PH_PASS, PH_BID, PH_TRUMP, PH_PLAY, PH_TRICK, PH_HAND, PH_OVER };
 enum Kind : u8 { SEAT_HUMAN, SEAT_AI, SEAT_AWAY };   // AWAY: a person dropped out, computer is playing
 
 struct HandResult { u8 bidder, bid, trump; int8_t pts[2]; int16_t gain[2], score[2]; };
@@ -177,6 +185,8 @@ struct View {
     u8  bids[4] = { BID_NONE, BID_NONE, BID_NONE, BID_NONE };
     u8  contract = 0, bidder = 0, trump = UNDECIDED;
     u32 hand = 0;                      // my cards only
+    bool passed[4] = {};               // who has chosen their cards to pass
+    u32 gave = 0, got = 0;             // mine only: cards I passed, and cards I was passed once everyone is done
     u8  nPlayed = 0;                   // cards played this hand, in order
     u8  played[32] = {};
     u8  firstLeader = 0;
@@ -192,6 +202,9 @@ struct View {
     u8  hostSeat = 0;
     u16 port = 0;                      // only set for the host's own lobby
 
+    bool myMove() const {                                             // everyone passes at once; otherwise it goes round
+        return phase == PH_PASS ? !passed[me] : (phase == PH_BID || phase == PH_TRUMP || phase == PH_PLAY) && turn == me;
+    }
     int highBid() const { int h = 0; for (int b : bids) if (b != BID_NONE) h = std::max(h, b); return h; }
     bool legalBid(int b) const {
         int h = highBid();
@@ -208,7 +221,7 @@ static vector<TrickInfo> tricksOf(const View& v) {
     vector<TrickInfo> out;
     int leader = v.firstLeader;
     for (int i = 0; i < v.nPlayed; i += 4) {
-        TrickInfo t{ leader, leader, 1, 0, { -1, -1, -1, -1 } };
+        TrickInfo t{ leader, leader, 1, 0,{ -1, -1, -1, -1 } };
         int best = -1;
         for (int k = 0; k < 4 && i + k < v.nPlayed; ++k) {
             int c = v.played[i + k];
@@ -243,6 +256,7 @@ static void scoreHand(const Rules& r, int bid, int bidTeam, const int pts[2], co
 struct Game {
     View v;                 // v.hand and v.me are filled in per viewer
     u32  hands[4] = {};
+    u32  given[4] = {}, received[4] = {};               // cards passed this hand, by seat
     std::mt19937_64 rng;
 
     explicit Game(u64 seed) : rng(seed) {}
@@ -257,15 +271,15 @@ struct Game {
         int deck[32];
         for (int i = 0; i < 32; ++i) deck[i] = i;
         for (int i = 31; i > 0; --i) std::swap(deck[i], deck[std::uniform_int_distribution<int>(0, i)(rng)]);
-        for (u32& h : hands) h = 0;
+        for (int i = 0; i < 4; ++i) { hands[i] = given[i] = received[i] = 0; v.passed[i] = false; }
         for (int i = 0; i < 32; ++i) hands[i & 3] |= bit(deck[i]);
         for (u8& b : v.bids) b = BID_NONE;
         v.contract = 0; v.trump = UNDECIDED; v.nPlayed = 0;
-        v.phase = PH_BID; v.turn = (v.dealer + 1) & 3;
+        v.phase = v.rules.pass ? PH_PASS : PH_BID; v.turn = (v.dealer + 1) & 3;
         v.handNo++; v.seq++;
         for (bool& r : v.ready) r = false;
     }
-    View viewFor(int seat) const { View o = v; o.me = u8(seat); o.hand = hands[seat]; return o; }
+    View viewFor(int seat) const { View o = v; o.me = u8(seat); o.hand = hands[seat]; o.gave = given[seat]; o.got = received[seat]; return o; }
 
     bool bid(int seat, int b) {
         if (v.phase != PH_BID || seat != v.turn || !viewFor(seat).legalBid(b)) return false;
@@ -283,6 +297,16 @@ struct Game {
         v.trump = u8(s); v.phase = PH_PLAY; v.seq++;
         return true;
     }
+    //  Nothing changes hands until all four have chosen. v.seq stays put until then,
+    //  so one player's choice never makes another player's choice look out of date.
+    bool pass(int seat, u32 cards) {
+        if (v.phase != PH_PASS || v.passed[seat] || (cards & ~hands[seat]) || bits(cards) != v.rules.pass) return false;
+        given[seat] = cards; v.passed[seat] = true;
+        for (bool p : v.passed) if (!p) return true;
+        for (int s = 0; s < 4; ++s) { received[s] = given[partner(s)]; hands[s] = (hands[s] & ~given[s]) | received[s]; }
+        v.phase = PH_BID; v.seq++;
+        return true;
+    }
     int ledSuit() const { return v.nPlayed & 3 ? suitOf(v.played[v.nPlayed & ~3]) : -1; }
     bool play(int seat, int c) {
         if (v.phase != PH_PLAY || seat != v.turn || c < 0 || c > 31) return false;
@@ -293,6 +317,13 @@ struct Game {
         if (v.nPlayed & 3) v.turn = (v.turn + 1) & 3;
         else { v.turn = u8(tricksOf(v).back().winner); v.phase = PH_TRICK; }
         return true;
+    }
+    int waitingOn() const {                            // a seat that has something to decide
+        if (v.phase == PH_PASS) for (int s = 0; s < 4; ++s) if (!v.passed[s]) return s;
+        return v.turn;
+    }
+    bool act(int seat, int x) {                        // x: a bid, a suit, a set of cards to pass, or a card
+        return v.phase == PH_BID ? bid(seat, x) : v.phase == PH_TRUMP ? chooseTrump(seat, x) : v.phase == PH_PASS ? pass(seat, u32(x)) : play(seat, x);
     }
     void gatherTrick() {                               // after everyone has seen the trick
         if (v.phase != PH_TRICK) return;
@@ -511,10 +542,17 @@ static int bestSuit(u32 hand, float* value = nullptr) {
     if (value) *value = bv;
     return b;
 }
+//  Passing piles cards up in both partners' hands, so a hand looks better than it
+//  plays. This is how much to take off, measured on solved deals.
+static float overrated(const Rules& r, bool noTrump) {
+    static const float SUIT[] = { 0, 0.8f, 1.1f }, NO[] = { 0, 0.3f, 0.5f };
+    return (noTrump ? NO : SUIT)[r.pass];
+}
 //  Rule-of-thumb bid, used by Easy and as the model of what other people bid.
 static int plainBid(const View& v, int seat, u32 hand, const u8 bids[4]) {
     float suitV; bestSuit(hand, &suitV);
-    float noV = estimate(hand, NOTRUMP);
+    suitV -= overrated(v.rules, false);
+    float noV = estimate(hand, NOTRUMP) - overrated(v.rules, true);
     int high = 0;
     for (int i = 0; i < 4; ++i) if (bids[i] != BID_NONE) high = std::max<int>(high, bids[i]);
     bool dealer = seat == v.dealer;
@@ -526,6 +564,43 @@ static int plainBid(const View& v, int seat, u32 hand, const u8 bids[4]) {
     }
     if (pick == BID_PASS && dealer && high == 0) pick = v.rules.minBid * 2;
     return pick;
+}
+
+//  Rule-of-thumb pass, used by Easy and as the model of what other people pass.
+//  Nobody has bid yet, so it treats its own best suit as the likely trump. The
+//  weights come from playing out the bidding and solving random deals.
+struct PassTaste { float trump, trumpRank, low, rank, king, ace, five, three, empty; };
+static const PassTaste PASS_TASTE = { 0.0f, 0.0f, 0.0f, -0.2f, -1.0f, -2.0f, -3.0f, -1.0f, 1.5f };
+static vector<u32> passChoices(u32 hand, int n) {
+    vector<u32> out;
+    for (int i = 0; i < 32; ++i) if (hand & bit(i)) {
+        if (n == 1) out.push_back(bit(i));
+        else for (int j = i + 1; j < 32; ++j) if (hand & bit(j)) out.push_back(bit(i) | bit(j));
+    }
+    return out;
+}
+static u32 plainPass(u32 hand, int n) {
+    const PassTaste& w = PASS_TASTE; const int trump = bestSuit(hand);
+    float best = -1e9f; u32 pick = 0;
+    for (u32 g : passChoices(hand, n)) {
+        float s = 0;
+        for (int c = 0; c < 32; ++c) if (g & bit(c)) {
+            int r = rankOf(c); bool t = suitOf(c) == trump;
+            if (cardPoints(c)) s += (c == FIVE_HEARTS ? w.five : w.three) + (t ? w.trump : 0);
+            else s += t ? w.trump + w.trumpRank * float(r) : w.low + w.rank * float(r) + (r == 7 ? w.ace : r == 6 ? w.king : 0);
+        }
+        s /= float(n);
+        for (int u = 0; u < 4; ++u) if (u != trump && (hand & suitMask(u)) && !(hand & ~g & suitMask(u))) s += w.empty / float(n);
+        if (s > best) { best = s; pick = g; }
+    }
+    return pick;
+}
+//  Lets everyone who hasn't bid yet bid by rule of thumb. Fills in w.bids and returns who ends up with the bid.
+static int finishBidding(View& w, const u32 h[4], int& high) {
+    for (int i = 1; i <= 4; ++i) { int s = (w.dealer + i) & 3; if (w.bids[s] == BID_NONE) w.bids[s] = u8(plainBid(w, s, h[s], w.bids)); }
+    int who = w.dealer; high = 0;                                      // the last to hold the high bid wins
+    for (int j = 1; j <= 4; ++j) { int s = (w.dealer + j) & 3; if (w.bids[s] && w.bids[s] >= high) { high = w.bids[s]; who = s; } }
+    return who;
 }
 
 //  The extra numbers are what the coach explains its advice with.
@@ -545,7 +620,7 @@ static const int ENOUGH = 12;                                        // fewer de
 struct Decision { int value = 0; int worlds = 0; vector<Option> options; Tally tally[5]; };
 
 //  What the cards played so far prove: who is out of what, and what is still hidden.
-struct Known { int need[4]; bool out[4][4]; u32 unseen; u32 gone[4]; };
+struct Known { int need[4]; bool out[4][4]; u32 unseen; u32 gone[4]; u32 mate; };     // mate: cards I passed that my partner still holds
 static Known study(const View& v) {
     Known k{};
     u32 seen = v.hand;
@@ -557,6 +632,7 @@ static Known study(const View& v) {
     }
     k.unseen = ~seen;
     k.need[v.me] = 0;
+    k.mate = v.gave & ~seen;
     return k;
 }
 
@@ -594,12 +670,16 @@ class Brain {
     }
 
     //  Deal the unseen cards at random, respecting who is known to be out of a suit.
-    bool dealUnseen(const View& v, const int need[4], const bool out[4][4], u32 unseen, u32 hands[4]) {
+    bool dealUnseen(const View& v, const Known& k, u32 hands[4]) {
+        const int pal = partner(v.me); const auto& out = k.out;
+        int need[4] = { k.need[0], k.need[1], k.need[2], k.need[3] };
+        need[pal] -= bits(k.mate);                               // the cards I passed are not a guess
+        const u32 unseen = k.unseen & ~k.mate;
         int cards[32], n = 0;
         for (int c = 0; c < 32; ++c) if (unseen & bit(c)) cards[n++] = c;
         for (int attempt = 0; attempt < 60; ++attempt) {
             for (int i = n - 1; i > 0; --i) std::swap(cards[i], cards[rng() % u64(i + 1)]);
-            auto options = [&](int c) { int k = 0; for (int s = 0; s < 4; ++s) k += s != v.me && need[s] && !out[s][suitOf(c)]; return k; };
+            auto options = [&](int c) { int o = 0; for (int s = 0; s < 4; ++s) o += s != v.me && need[s] && !out[s][suitOf(c)]; return o; };
             std::stable_sort(cards, cards + n, [&](int a, int b) { return options(a) < options(b); });
             int room[4] = { need[0], need[1], need[2], need[3] };
             u32 h[4] = {};
@@ -615,7 +695,7 @@ class Brain {
                     r -= room[s];
                 }
             }
-            if (ok) { for (int s = 0; s < 4; ++s) hands[s] = h[s]; hands[v.me] = v.hand; return true; }
+            if (ok) { for (int s = 0; s < 4; ++s) hands[s] = h[s]; hands[pal] |= k.mate; hands[v.me] = v.hand; return true; }
         }
         return false;
     }
@@ -628,7 +708,8 @@ class Brain {
             if (b == BID_NONE) break;
             if (s != v.me) {
                 float sv; bestSuit(full[s], &sv);
-                float nv = estimate(full[s], NOTRUMP) - 0.4f;
+                const float raw = sv; sv -= overrated(v.rules, false);
+                float nv = estimate(full[s], NOTRUMP) - overrated(v.rules, true) - 0.4f;
                 bool forced = s == v.dealer && high == 0 && b <= v.rules.minBid * 2;
                 if (b == BID_PASS) {
                     int need = std::max<int>(v.rules.minBid, bidPoints(high) + (s == v.dealer || !bidNo(high) ? 0 : 1));
@@ -637,7 +718,7 @@ class Brain {
                 else if (!forced) {
                     w *= sigmoid(1.5f * ((bidNo(b) ? nv : sv) - float(bidPoints(b)) + 0.5f));
                 }
-                if (v.trump < 4 && s == v.bidder) w *= std::exp(1.2f * (estimate(full[s], v.trump) - sv));
+                if (v.trump < 4 && s == v.bidder) w *= std::exp(1.2f * (estimate(full[s], v.trump) - raw));
             }
             high = std::max(high, b);
         }
@@ -649,7 +730,7 @@ class Brain {
         const int TRY = 10;
         u32 cand[TRY][4]; float w[TRY]; float sum = 0; int n = 0;
         for (int i = 0; i < TRY; ++i) {
-            if (!dealUnseen(v, k.need, k.out, k.unseen, cand[n])) continue;
+            if (!dealUnseen(v, k, cand[n])) continue;
             u32 full[4];
             for (int s = 0; s < 4; ++s) full[s] = cand[n][s] | k.gone[s];
             sum += w[n] = bidFit(v, full); ++n;
@@ -786,6 +867,41 @@ public:
         return d;
     }
 
+    //  Try every set of cards: in each imagined deal the others pass and everyone
+    //  bids by rule of thumb, then the hand is solved. Sets that keep doing badly are dropped.
+    Decision choosePass(const View& v, int level, const std::atomic<bool>* stop) {
+        Decision d; const int n = v.rules.pass, us = teamOf(v.me);
+        d.value = int(plainPass(v.hand, n));
+        if (level == 0) return d;
+        struct Try { u32 cards; double sum, took; };
+        vector<Try> tries;
+        for (u32 g : passChoices(v.hand, n)) tries.push_back({ g, g == u32(d.value) ? 1e-6 : 0.0, 0 });
+        auto better = [](const Try& a, const Try& b) { return a.sum > b.sum; };
+        const Known k = study(v); const double t0 = now(); Limits L = level >= 2 ? Limits{ 160, 1.6 } : Limits{ 20, 0.6 }; if (teach) L.seconds = 2.5;
+        while (d.worlds < L.worlds && (now() - t0 < L.seconds || d.worlds < 2) && !(stop && *stop)) {
+            u32 h[4], g[4];
+            if (!imagine(v, k, h)) break;
+            for (int s = 0; s < 4; ++s) g[s] = plainPass(h[s], n);
+            for (Try& x : tries) {
+                u32 f[4]; g[v.me] = x.cards;
+                for (int s = 0; s < 4; ++s) f[s] = (h[s] & ~g[s]) | g[partner(s)];
+                View w = v; int high = 0; const int who = finishBidding(w, f, high);
+                solver.set(f, bidNo(high) ? int(NOTRUMP) : bestSuit(f[who]), stop);
+                int p = solver.solve(who);
+                if (stop && *stop) return d;
+                x.sum += prospect(v, high, who, p, us); x.took += us == 0 ? p : 10 - p;
+            }
+            ++d.worlds;
+            const size_t keep = d.worlds == 2 ? 14 : d.worlds == 5 ? 7 : d.worlds == 12 ? 4 : tries.size();
+            if (keep < tries.size()) { std::stable_sort(tries.begin(), tries.end(), better); tries.resize(keep); }
+        }
+        if (!d.worlds) return d;
+        std::stable_sort(tries.begin(), tries.end(), better);
+        d.value = int(tries[0].cards);
+        for (const Try& x : tries) d.options.push_back({ int(x.cards), x.sum / d.worlds, x.took / d.worlds });
+        return d;
+    }
+
     //  Try every sensible bid: in each imagined deal the players after me bid by
     //  rule of thumb, then the final contract is solved.
     Decision chooseBid(const View& v, int level, const std::atomic<bool>* stop) {
@@ -814,9 +930,7 @@ public:
             for (size_t i = 0; i < cand.size(); ++i) {
                 View w = v;
                 w.bids[v.me] = u8(cand[i]);
-                for (int s = v.me; s != v.dealer;) { s = (s + 1) & 3; w.bids[s] = u8(plainBid(w, s, h[s], w.bids)); }
-                int high = 0, who = v.me;                                  // the last to hold the high bid wins
-                for (int j = 1; j <= 4; ++j) { int s = (v.dealer + j) & 3; if (w.bids[s] && w.bids[s] >= high) { high = w.bids[s]; who = s; } }
+                int high = 0; const int who = finishBidding(w, h, high);
                 if (who == v.me && !bidNo(high)) for (int t = 0; t < 4; ++t) suitSum[i][size_t(t)] += tryT[t] ? prospect(v, high, who, solve(who, t), us) : -9;
                 else rest[i] += prospect(v, high, who, solve(who, bidNo(high) ? NOTRUMP : bestSuit(h[who])), us);
             }
@@ -834,6 +948,7 @@ public:
     Decision decide(const View& v, int level, const std::atomic<bool>* stop = nullptr) {
         if (v.phase == PH_BID)   return chooseBid(v, level, stop);
         if (v.phase == PH_TRUMP) return chooseTrump(v, level, stop);
+        if (v.phase == PH_PASS)  return choosePass(v, level, stop);
         return choosePlay(v, level, stop);
     }
     Solver& exact() { return solver; }
@@ -926,6 +1041,34 @@ static Advice adviseBid(const View& v, const Decision& d) {
     return o;
 }
 
+//  "the king of clubs and the 8 of hearts"
+static string cardList(u32 cards) {
+    string o;
+    for (int c = 31; c >= 0; --c) if (cards & bit(c)) o += (o.empty() ? "the " : " and the ") + cardWord(c);
+    return o;
+}
+static Advice advisePass(const View& v, const Decision& d) {
+    Advice o; o.value = d.value;
+    const u32 cards = u32(d.value), left = v.hand & ~cards; const string pal = v.name[partner(v.me)];
+    o.head = "Pass " + cardList(cards);
+    int dull = 0, strong = 0;                                        // mentioned together, so nothing is said twice
+    for (int c = 31; c >= 0; --c) if (cards & bit(c)) {
+        const int s = suitOf(c);
+        if (c == FIVE_HEARTS) o.say(pal + " looks more likely to bring the 5 of hearts home than you do.");
+        else if (c == THREE_SPADES) o.say("You want the 3 of spades to land in the other side's trick, and " + pal + " looks more likely to manage that.");
+        else if (rankOf(c) >= 4) ++strong;
+        else if (left & suitMask(s)) ++dull;
+        if (!(left & suitMask(s)) && lowBit(cards & suitMask(s)) == c)
+            o.say("With no " + string(SUIT_NAME[s]) + " left, you could trump them later.");
+    }
+    if (strong) o.say(string(strong > 1 ? "Those high cards look" : "That high card looks") + " more useful in " + pal + "'s hand than in yours.");
+    if (dull) o.say(dull > 1 ? "Neither card is likely to win a trick, so you won't miss them." : bits(cards) > 1 ? "The low card isn't likely to win a trick, so you won't miss it." : "It isn't likely to win a trick, so you won't miss it.");
+    const int keep = bestSuit(left);
+    if (bits(left & suitMask(keep)) >= 4) o.say("You keep " + count(bits(left & suitMask(keep)), suitWord(keep)) + ", which could make a good trump suit.");
+    if (d.options.size() > 1 && d.options[0].worth - d.options[1].worth < 0.006) o.say("Close call: passing " + cardList(u32(d.options[1].value)) + " is about as good.");
+    return o;
+}
+
 static Advice adviseTrump(const View& v, const Decision& d) {
     Advice o; o.value = d.value;
     o.head = "Choose " + string(SUIT_NAME[d.value]);
@@ -964,7 +1107,7 @@ static int threats(const View& v, const Known& k, int c, int led) {
         int s = (v.me + i - (v.nPlayed & 3)) & 3;
         if (teamOf(s) == teamOf(v.me)) continue;
         for (int x = 0; x < 32; ++x) {
-            if (!(k.unseen & bit(x)) || k.out[s][suitOf(x)] || !beats(x, c, v.trump)) continue;
+            if (!(k.unseen & bit(x)) || k.out[s][suitOf(x)] || (k.mate & bit(x)) || !beats(x, c, v.trump)) continue;
             if (suitOf(x) != suitOf(c)) out |= 2;
             else if (suitOf(c) == led || led != v.trump) out |= 1;
         }
@@ -1069,7 +1212,7 @@ static Advice advisePlay(const View& v, const Decision& d) {
 }
 
 static Advice advise(const View& v, const Decision& d) {
-    return v.phase == PH_BID ? adviseBid(v, d) : v.phase == PH_TRUMP ? adviseTrump(v, d) : advisePlay(v, d);
+    return v.phase == PH_BID ? adviseBid(v, d) : v.phase == PH_TRUMP ? adviseTrump(v, d) : v.phase == PH_PASS ? advisePass(v, d) : advisePlay(v, d);
 }
 
 //  What just happened, for when it isn't your turn.
@@ -1081,6 +1224,7 @@ static Advice narrate(const View& v) {
     if (v.phase == PH_BID) {
         int prev = (v.turn + 3) & 3, b = v.bids[prev];
         o.head = "The bidding";
+        if (b == BID_NONE && v.got) o.say(v.name[partner(v.me)] + " passed you " + cardList(v.got) + ".");
         if (b == BID_NONE) o.say(v.name[v.turn] + " sits to the left of the dealer and bids first. Everyone gets one turn.");
         else if (b == BID_PASS) o.say(name(prev) + " passed.");
         else if (bidNo(b)) o.say(name(prev) + " bid " + bidName(b) + ". That's a promise to take " + std::to_string(bidPoints(b)) + " points with no trump suit. It beats a plain " + std::to_string(bidPoints(b)) + ", and it counts double.");
@@ -1089,6 +1233,10 @@ static Advice narrate(const View& v) {
     else if (v.phase == PH_TRUMP) {
         o.head = v.name[v.turn] + " won the bid";
         o.say("The highest bidder names trump and leads the first card. " + v.name[v.turn] + " has to take " + std::to_string(bidPoints(v.contract)) + " points together with " + (partner(v.turn) == v.me ? "you" : v.name[partner(v.turn)]) + ".");
+    }
+    else if (v.phase == PH_PASS) {
+        o.head = "Passing cards";
+        o.say("Everyone gives their partner " + count(v.rules.pass, "card") + " face down. You'll see what " + v.name[partner(v.me)] + " gave you once everybody has passed. Then the bidding starts.");
     }
     else if (v.phase == PH_PLAY) {
         auto tr = tricksOf(v);
@@ -1188,7 +1336,7 @@ typedef socklen_t socklen_type;
 static const int DEFAULT_PORT = 5253;
 static const int PORT_TRIES = 5;                 // the host takes the first free port of these
 static const u32 MAGIC = 0x3553414Bu;
-static const u8  PROTOCOL = 1;
+static const u8  PROTOCOL = 3;
 
 static void netStart() {
 #if defined(_WIN32)
@@ -1202,7 +1350,7 @@ static void setOption(sock_t s, int level, int name) {
 }
 
 enum Msg : u8 {
-    M_HELLO = 1, M_BID, M_TRUMP, M_PLAY, M_READY, M_CHAT, M_SIT, M_START, M_PONG, M_CONFIG,     // to the host
+    M_HELLO = 1, M_BID, M_TRUMP, M_PLAY, M_READY, M_CHAT, M_SIT, M_START, M_PONG, M_CONFIG, M_PASS,   // to the host
     M_WELCOME = 65, M_STATE, M_SAID, M_REJECT, M_PING                                           // from the host
 };
 
@@ -1237,9 +1385,9 @@ static const size_t NAME_MAX_LEN = 12;
 static string packView(const View& v) {
     Writer w(M_STATE);
     w.w8(v.phase).w32(v.seq).w8(v.me).w8(v.dealer).w8(v.turn);
-    w.w8(v.rules.minBid).w8((v.rules.sixtyTwo ? 1 : 0) | (v.rules.bidToGoOut ? 2 : 0));
-    for (int i = 0; i < 4; ++i) w.w8(v.bids[i]).w8(v.kind[i]).w8(v.ready[i]).str(v.name[i]);
-    w.w8(v.contract).w8(v.bidder).w8(v.trump).w32(v.hand).w8(v.firstLeader).w8(v.nPlayed);
+    w.w8(v.rules.minBid).w8(v.rules.pass).w8((v.rules.sixtyTwo ? 1 : 0) | (v.rules.bidToGoOut ? 2 : 0));
+    for (int i = 0; i < 4; ++i) w.w8(v.bids[i]).w8(v.kind[i]).w8((v.ready[i] ? 1 : 0) | (v.passed[i] ? 2 : 0)).str(v.name[i]);
+    w.w8(v.contract).w8(v.bidder).w8(v.trump).w32(v.hand).w32(v.gave).w32(v.got).w8(v.firstLeader).w8(v.nPlayed);
     for (int i = 0; i < v.nPlayed; ++i) w.w8(v.played[i]);
     w.w16(v.score[0]).w16(v.score[1]).w16(v.target).w16(v.handNo).w8(v.winner).w8(v.level).w8(v.hostSeat).w16(v.port);
     size_t n = std::min<size_t>(v.history.size(), 120), from = v.history.size() - n;
@@ -1255,12 +1403,12 @@ static string packView(const View& v) {
 static bool unpackView(Reader& r, View& v) {
     v = View();
     v.phase = r.r8(); v.seq = r.r32(); v.me = r.r8(); v.dealer = r.r8(); v.turn = r.r8();
-    v.rules.minBid = r.r8(); u8 f = r.r8(); v.rules.sixtyTwo = f & 1; v.rules.bidToGoOut = f & 2;
+    v.rules.minBid = r.r8(); v.rules.pass = r.r8(); u8 f = r.r8(); v.rules.sixtyTwo = f & 1; v.rules.bidToGoOut = f & 2;
     for (int i = 0; i < 4; ++i) {
-        v.bids[i] = r.r8(); v.kind[i] = r.r8(); v.ready[i] = r.r8() != 0; v.name[i] = cleanText(r.str(), NAME_MAX_LEN);
+        v.bids[i] = r.r8(); v.kind[i] = r.r8(); u8 g = r.r8(); v.ready[i] = g & 1; v.passed[i] = g & 2; v.name[i] = cleanText(r.str(), NAME_MAX_LEN);
         if (v.kind[i] > SEAT_AWAY || (v.bids[i] != BID_NONE && v.bids[i] > 25)) return false;
     }
-    v.contract = r.r8(); v.bidder = r.r8(); v.trump = r.r8(); v.hand = r.r32(); v.firstLeader = r.r8(); v.nPlayed = r.r8();
+    v.contract = r.r8(); v.bidder = r.r8(); v.trump = r.r8(); v.hand = r.r32(); v.gave = r.r32(); v.got = r.r32(); v.firstLeader = r.r8(); v.nPlayed = r.r8();
     if (v.nPlayed > 32) return false;
     u32 seen = v.hand;
     for (int i = 0; i < v.nPlayed; ++i) {
@@ -1281,6 +1429,8 @@ static bool unpackView(Reader& r, View& v) {
     return r.ok && v.phase <= PH_OVER && v.me < 4 && v.dealer < 4 && v.turn < 4 && v.bidder < 4 && v.firstLeader < 4
         && v.hostSeat < 4 && v.trump <= UNDECIDED && v.contract <= 25 && v.level <= 2
         && v.rules.minBid >= 5 && v.rules.minBid <= 7 && bits(v.hand) <= 8
+        && v.rules.pass <= PASS_MAX && (v.phase != PH_PASS || v.rules.pass) && bits(v.gave) <= v.rules.pass && bits(v.got) <= v.rules.pass
+        && !(v.gave & (v.phase == PH_PASS ? ~v.hand : v.hand | v.got))
         && (v.phase != PH_TRICK || (v.nPlayed && !(v.nPlayed & 3)))
         && (v.phase < PH_PLAY || v.trump <= NOTRUMP) && (v.phase < PH_HAND || !v.history.empty());
 }
@@ -1408,6 +1558,7 @@ class Host {
         case M_BID: { u32 q = r.r32(); int b = r.r8(); if (r.ok && q == game.v.seq) game.bid(c.seat, b); break; }
         case M_TRUMP: { u32 q = r.r32(); int s = r.r8(); if (r.ok && q == game.v.seq) game.chooseTrump(c.seat, s); break; }
         case M_PLAY: { u32 q = r.r32(); int k = r.r8(); if (r.ok && q == game.v.seq) game.play(c.seat, k); break; }
+        case M_PASS: { u32 q = r.r32(), k = r.r32(); if (r.ok && q == game.v.seq && game.pass(c.seat, k)) dirty = true; break; }
         case M_READY: if (game.v.phase == PH_HAND && !game.v.ready[c.seat]) { game.v.ready[c.seat] = true; dirty = true; } break;
         case M_CHAT: {
             string t = cleanText(r.str(), 120);
@@ -1425,9 +1576,9 @@ class Host {
             break;
         }
         case M_CONFIG: {
-            int mb = r.r8(), f = r.r8(), lv = r.r8();
-            if (!r.ok || !c.isHost || inGame() || mb < 5 || mb > 7 || lv > 2) break;
-            game.v.rules.minBid = u8(mb); game.v.rules.sixtyTwo = f & 1; game.v.rules.bidToGoOut = f & 2; game.v.level = u8(lv);
+            int mb = r.r8(), f = r.r8(), lv = r.r8(), ps = r.r8();
+            if (!r.ok || !c.isHost || inGame() || mb < 5 || mb > 7 || lv > 2 || ps > PASS_MAX) break;
+            game.v.rules.minBid = u8(mb); game.v.rules.pass = u8(ps); game.v.rules.sixtyTwo = f & 1; game.v.rules.bidToGoOut = f & 2; game.v.level = u8(lv);
             dirty = true;
             break;
         }
@@ -1467,21 +1618,21 @@ class Host {
 
     void runComputers() {
         View& v = game.v;
-        bool active = v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY;
-        bool computer = active && seats[v.turn].kind != SEAT_HUMAN;
+        int who = -1;                                              // the computer seat that has to decide something
+        if (v.phase == PH_PASS) { for (int i = 0; i < 4; ++i) if (seats[i].kind != SEAT_HUMAN && !v.passed[i] && (who < 0 || i == thinkSeat)) who = i; }
+        else if ((v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY) && seats[v.turn].kind != SEAT_HUMAN) who = v.turn;
         if (thinking.valid()) {
-            if (!computer || thinkSeq != v.seq) stopThinking = true;
+            if (who != thinkSeat || thinkSeq != v.seq) stopThinking = true;
             if (thinking.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
             if (stopThinking) { thinking.get(); stopThinking = false; return; }
-            if (now() - changed < (v.phase == PH_PLAY ? 0.65 : 0.95) * thinkTime * PACE) return;
+            const bool firstBid = v.phase == PH_BID && v.rules.pass && v.turn == ((v.dealer + 1) & 3);   // time to look at the new cards
+            if (now() - changed < (v.phase == PH_PLAY ? 0.65 : firstBid ? 2.4 : 0.95) * thinkTime * PACE) return;
             int x = thinking.get().value;
-            if (v.phase == PH_BID) game.bid(thinkSeat, x);
-            else if (v.phase == PH_TRUMP) game.chooseTrump(thinkSeat, x);
-            else game.play(thinkSeat, x);
+            if (game.act(thinkSeat, x)) dirty = true;
             return;
         }
-        if (!computer) return;
-        thinkSeq = v.seq; thinkSeat = v.turn; stopThinking = false;
+        if (who < 0) return;
+        thinkSeq = v.seq; thinkSeat = who; stopThinking = false;
         View mine = game.viewFor(thinkSeat);                       // only what that seat may know
         int level = v.level;
         thinking = std::async(std::launch::async, [this, mine, level] { return brain.decide(mine, level, &stopThinking); });
@@ -1712,12 +1863,13 @@ struct Client {
     }
     void bid(int b) { if (conn) conn->send(Writer(M_BID).w32(v.seq).w8(b)); }
     void trump(int s) { if (conn) conn->send(Writer(M_TRUMP).w32(v.seq).w8(s)); }
+    void pass(u32 cards) { if (conn) conn->send(Writer(M_PASS).w32(v.seq).w32(cards)); }
     void play(int c) { if (conn) conn->send(Writer(M_PLAY).w32(v.seq).w8(c)); }
     void ready() { if (conn) conn->send(Writer(M_READY)); }
     void start() { if (conn) conn->send(Writer(M_START)); }
     void sit(int s) { if (conn) conn->send(Writer(M_SIT).w8(s)); }
     void say(const string& t) { if (conn) conn->send(Writer(M_CHAT).str(t)); }
-    void config(const Rules& r, int level) { if (conn) conn->send(Writer(M_CONFIG).w8(r.minBid).w8((r.sixtyTwo ? 1 : 0) | (r.bidToGoOut ? 2 : 0)).w8(level)); }
+    void config(const Rules& r, int level) { if (conn) conn->send(Writer(M_CONFIG).w8(r.minBid).w8((r.sixtyTwo ? 1 : 0) | (r.bidToGoOut ? 2 : 0)).w8(level).w8(r.pass)); }
 };
 
 // ============================================================================
@@ -1894,7 +2046,7 @@ static const char* const FONT_SANS =
 struct Color { float r, g, b, a; };
 static Color rgb(u32 hex, float a = 1) { return { float(hex >> 16 & 255) / 255, float(hex >> 8 & 255) / 255, float(hex & 255) / 255, a }; }
 static const Color INK = rgb(0x231F1C), PAPER = rgb(0xF8F5EC), RED = rgb(0xA91D2C), CARD = rgb(0xFFFEFB), LINEN = rgb(0xB7AF96),
-GREY = rgb(0x6A645A), GOLD = rgb(0xC98F1B), PIP_RED = rgb(0xC21A2B), PIP_BLACK = rgb(0x1D1A19);
+GREY = rgb(0x6A645A), GOLD = rgb(0xC98F1B), PIP_RED = rgb(0xC21A2B), PIP_BLACK = rgb(0x1D1A19), BLUE = rgb(0x1F4668);
 static Color fade(Color c, float a) { c.a *= a; return c; }
 
 enum Font { SLAB, SANS };
@@ -2303,9 +2455,9 @@ struct Renderer {
     int backScene = -1, backW = 0, backH = 0;
 
     void init() {
-        shapeProg = program({ { GL_VERTEX_SHADER, VERT }, { GL_FRAGMENT_SHADER, FRAG } });
-        linenProg = program({ { GL_VERTEX_SHADER, FULL_VERT }, { GL_FRAGMENT_SHADER, LINEN_FRAG } });
-        copyProg = program({ { GL_VERTEX_SHADER, FULL_VERT }, { GL_FRAGMENT_SHADER, COPY_FRAG } });
+        shapeProg = program({ { GL_VERTEX_SHADER, VERT },{ GL_FRAGMENT_SHADER, FRAG } });
+        linenProg = program({ { GL_VERTEX_SHADER, FULL_VERT },{ GL_FRAGMENT_SHADER, LINEN_FRAG } });
+        copyProg = program({ { GL_VERTEX_SHADER, FULL_VERT },{ GL_FRAGMENT_SHADER, COPY_FRAG } });
         glGenVertexArrays(1, &vao); glBindVertexArray(vao);
         glGenBuffers(1, &ssbo);
         glGenFramebuffers(1, &backFbo);
@@ -2419,12 +2571,12 @@ static void drawCardFace(Canvas& c, int card) {
     if (court) return;
     if (r == 7) { c.suit(s, s == SPADES ? 64.f : 50.f, 0, 0, col); return; }
     static const vector<std::pair<float, float>> PIPS[] = {
-        { { -1, -1 }, { 1, -1 }, { 0, -.5f }, { -1, 0 }, { 1, 0 }, { -1, 1 }, { 1, 1 } },
-        { { -1, -1 }, { 1, -1 }, { 0, -.5f }, { -1, 0 }, { 1, 0 }, { 0, .5f }, { -1, 1 }, { 1, 1 } },
-        { { -1, -1 }, { 1, -1 }, { -1, -.333f }, { 1, -.333f }, { 0, 0 }, { -1, .333f }, { 1, .333f }, { -1, 1 }, { 1, 1 } },
-        { { -1, -1 }, { 1, -1 }, { 0, -.667f }, { -1, -.333f }, { 1, -.333f }, { -1, .333f }, { 1, .333f }, { 0, .667f }, { -1, 1 }, { 1, 1 } },
-        { { -1, -1 }, { 1, -1 }, { 0, 0 }, { -1, 1 }, { 1, 1 } },
-        { { 0, -1 }, { 0, 0 }, { 0, 1 } } };
+        { { -1, -1 },{ 1, -1 },{ 0, -.5f },{ -1, 0 },{ 1, 0 },{ -1, 1 },{ 1, 1 } },
+        { { -1, -1 },{ 1, -1 },{ 0, -.5f },{ -1, 0 },{ 1, 0 },{ 0, .5f },{ -1, 1 },{ 1, 1 } },
+        { { -1, -1 },{ 1, -1 },{ -1, -.333f },{ 1, -.333f },{ 0, 0 },{ -1, .333f },{ 1, .333f },{ -1, 1 },{ 1, 1 } },
+        { { -1, -1 },{ 1, -1 },{ 0, -.667f },{ -1, -.333f },{ 1, -.333f },{ -1, .333f },{ 1, .333f },{ 0, .667f },{ -1, 1 },{ 1, 1 } },
+        { { -1, -1 },{ 1, -1 },{ 0, 0 },{ -1, 1 },{ 1, 1 } },
+        { { 0, -1 },{ 0, 0 },{ 0, 1 } } };
     const auto& pips = card == FIVE_HEARTS ? PIPS[4] : card == THREE_SPADES ? PIPS[5] : PIPS[r];
     for (auto [x, y] : pips) { c.push(); c.move(x * 20, y * 49); if (y > 0.01f) c.turn(PI); c.suit(s, 23, 0, 0, col); c.pop(); }
     if (cardPoints(card)) {                                          // the two cards that matter say so
@@ -2451,7 +2603,7 @@ struct Sprite {
         x += (tx - x) * k; y += (ty - y) * k; rot += (trot - rot) * k; size += (tsize - size) * k; face += (tface - face) * f;
         alpha += (talpha - alpha) * (1 - std::exp(-dt * 7));
     }
-    void draw(Canvas& c, int card, float dim, float lift, bool mark = false) const {
+    void draw(Canvas& c, int card, float dim, float lift, bool mark = false, bool fresh = false) const {
         if (zone == NONE || alpha < 0.02f) return;
         c.push(); c.move(x, y); c.turn(rot); c.scale(size, size); c.t.alpha *= alpha;
         c.shadow(-CW / 2 + 2, -CH / 2 + 4 + lift * 4, CW - 4, CH - 4, 9, 7 + lift * 7, rgb(0x1A1408, 0.38f));
@@ -2460,6 +2612,7 @@ struct Sprite {
         c.scale(std::max(0.02f, std::fabs(turn)), 1);
         if (turn > 0) drawCardFace(c, card); else drawCardBack(c);
         if (dim > 0) c.box(-CW / 2, -CH / 2, CW, CH, 9, fade(rgb(0x8E8672), dim));
+        if (fresh) c.ring(-CW / 2, -CH / 2, CW, CH, 9, 4, BLUE);     // picked to pass, or just passed to me
         if (mark) c.ring(-CW / 2 - 3, -CH / 2 - 3, CW + 6, CH + 6, 11, 4, GOLD);
         c.pop();
     }
@@ -2486,6 +2639,7 @@ struct App {
 
     View shown; bool haveShown = false;                              // what the sprites currently represent
     Sprite card[32]; double dealt = 0; int picked = -1; string caption;
+    vector<int> chosen; double giftUntil = 0;                        // cards picked to pass; how long to say what I was given
     int sentBidSeq = -1;
     Coach coach; bool coachOn = false; int lesson = -1;              // lesson: page of the introduction, -1 when done
 
@@ -2541,12 +2695,13 @@ struct App {
     bool houseRules(float x, float y, float w) {
         Rules r0 = rules; int l0 = level;
         choice(x, y, w, "Computer players", "", { "Easy", "Medium", "Hard" }, level);
-        int mb = rules.minBid - 5, st = rules.sixtyTwo ? 0 : 1, go = rules.bidToGoOut ? 0 : 1;
+        int mb = rules.minBid - 5, st = rules.sixtyTwo ? 0 : 1, go = rules.bidToGoOut ? 0 : 1, ps = rules.pass;
         choice(x, y + 56, w, "Lowest bid", "", { "5", "6", "7" }, mb);
-        choice(x, y + 112, w, "Play to 62 after a no trump is made", "Otherwise the game always ends at 52.", { "Yes", "No" }, st);
-        choice(x, y + 184, w, "Bid to go out", "Within 7 of the target, you only add points on your own bid.", { "Yes", "No" }, go);
-        rules.minBid = u8(mb + 5); rules.sixtyTwo = st == 0; rules.bidToGoOut = go == 0;
-        return rules.minBid != r0.minBid || rules.sixtyTwo != r0.sixtyTwo || rules.bidToGoOut != r0.bidToGoOut || level != l0;
+        choice(x, y + 112, w, "Cards to pass", "Face down, to your partner, before the bidding.", { "0", "1", "2" }, ps);
+        choice(x, y + 184, w, "Play to 62 after a no trump is made", "Otherwise the game always ends at 52.", { "Yes", "No" }, st);
+        choice(x, y + 256, w, "Bid to go out", "Within 7 of the target, you only add points on your own bid.", { "Yes", "No" }, go);
+        rules.minBid = u8(mb + 5); rules.pass = u8(ps); rules.sixtyTwo = st == 0; rules.bidToGoOut = go == 0;
+        return rules.minBid != r0.minBid || rules.pass != r0.pass || rules.sixtyTwo != r0.sixtyTwo || rules.bidToGoOut != r0.bidToGoOut || level != l0;
     }
 
     // ---- moving between screens ---------------------------------------------
@@ -2585,10 +2740,11 @@ struct App {
         if (!haveShown) sentBidSeq = -1;                             // a new table counts from zero again
         bool newHand = !haveShown || n.handNo != shown.handNo || (shown.phase == PH_LOBBY && n.phase != PH_LOBBY) || n.me != shown.me;
         bool joinedLate = newHand && n.nPlayed > 0;
+        const u32 had = newHand ? n.hand : shown.hand;
         shown = n; haveShown = true;
         if (n.phase == PH_LOBBY) return;
         if (newHand) {
-            caption.clear(); picked = -1; lastOpen = false;
+            caption.clear(); picked = -1; lastOpen = false; giftUntil = 0;
             dealt = joinedLate ? t - 9 : t;
             V2 from = seatSpot(rel(n.dealer));
             int k = 0;
@@ -2599,6 +2755,16 @@ struct App {
                 s.zone = Sprite::HAND; s.x = from.x; s.y = from.y; s.size = 0.55f; s.wait = dealt + 0.07 * k++;
             }
         }
+        if (newHand || n.phase != PH_PASS) chosen.clear();
+        if (const u32 in = n.hand & ~had) {                          // everyone has passed: cards change hands
+            V2 p = seatSpot(2);
+            for (int i = 0; i < 32; ++i) {
+                Sprite& s = card[i];
+                if (in & bit(i)) { s = Sprite(); s.zone = Sprite::HAND; s.x = p.x; s.y = p.y; s.size = 0.55f; }
+                else if (n.gave & had & bit(i)) { s.zone = Sprite::GONE; s.aim(p.x, p.y, 0, 0.55f); s.tface = 0; s.talpha = 0; }
+            }
+            giftUntil = t + 5; wake(5.5);
+        }
         auto tr = tricksOf(n);
         bool showLast = n.phase == PH_PLAY || n.phase == PH_TRICK;
         for (size_t i = 0; i < tr.size(); ++i) {
@@ -2606,7 +2772,7 @@ struct App {
             for (int k = 0; k < tr[i].n; ++k) {
                 int id = tr[i].card[k], seat = (tr[i].leader + k) & 3; Sprite& s = card[id];
                 if (current) {
-                    if (s.zone == Sprite::NONE) { V2 p = seatSpot(rel(seat)); s = Sprite(); s.x = p.x; s.y = p.y; s.size = 0.55f; s.rot = rel(seat) == 1 ? PI / 2 : rel(seat) == 3 ? -PI / 2 : 0; }
+                    if (s.zone == Sprite::NONE || s.zone == Sprite::GONE) { V2 p = seatSpot(rel(seat)); s = Sprite(); s.x = p.x; s.y = p.y; s.size = 0.55f; s.rot = rel(seat) == 1 ? PI / 2 : rel(seat) == 3 ? -PI / 2 : 0; }
                     s.zone = Sprite::TRICK; s.order = int(i) * 4 + k; s.wait = 0; s.tface = 1;
                 }
                 else if (s.zone != Sprite::GONE) {
@@ -2653,11 +2819,11 @@ struct App {
     void drawSetup(bool network) {
         float x = gl.vw / 2 - 380;
         title(network ? "Host a table" : "Play the computer", x);
-        paper(x, 152, 760, network ? 340 : 320);
+        paper(x, 152, 760, network ? 412 : 392);
         houseRules(x + 32, 182, 696);
-        if (network) c.text(SANS, 16, x + 32, 466, "Other people join from this network, or over the internet through port " + std::to_string(port) + ".", GREY);
-        if (button(x + 560, network ? 512.f : 494.f, 200, 52, network ? "Open the table" : "Deal", STRONG) || enterPressed()) openTable(network);
-        if (!notice.empty()) c.text(SANS, 18, x, 540, notice, RED);
+        if (network) c.text(SANS, 16, x + 32, 538, "Other people join from this network, or over the internet through port " + std::to_string(port) + ".", GREY);
+        if (button(x + 560, network ? 584.f : 566.f, 200, 52, network ? "Open the table" : "Deal", STRONG) || enterPressed()) openTable(network);
+        if (!notice.empty()) c.text(SANS, 18, x, 616, notice, RED);
     }
     void drawJoin() {
         float x = gl.vw / 2 - 380;
@@ -2695,6 +2861,7 @@ struct App {
         const P left[] = {
             { "The deck", "Eights to aces in every suit, the 7 of clubs and the 7 of diamonds, plus the 5 of hearts and the 3 of spades. Everyone gets eight cards. You and the person across from you are partners." },
             { "The points", "Each trick is worth 1 point. Whoever takes the 5 of hearts gets 5 more, and whoever takes the 3 of spades loses 3. That makes 10 points in every hand." },
+            { "Passing", r.pass ? "Before the bidding, everyone passes " + count(r.pass, "card") + " face down to their partner." : string("You can also set the game so partners pass each other 1 or 2 cards before the bidding.") },
             { "Bidding", "Starting left of the dealer, everyone gets one turn to bid or pass. You're bidding how many points your side will take, from " + std::to_string(r.minBid) + " to 12. A bid of 7 no means 7 with no trump, and it beats a plain 7. The dealer goes last and can take the bid for the same amount. If everyone else passes, the dealer has to bid." } };
         const P right[] = {
             { "The play", "The highest bidder names trump, unless the bid was no trump, and leads the first card. Follow suit if you can. If you can't, play anything. The highest trump takes the trick, or the highest card of the suit led. The winner leads next." },
@@ -2716,7 +2883,7 @@ struct App {
         c.shadow(cx - 70, cy - 70, 140, 140, 10, 12, rgb(0x1A1408, 0.35f));
         c.box(cx - 70, cy - 70, 140, 140, 10, rgb(0x5E4630));
         c.stitch(CH_STAR, cx - 42.5f, cy - 42.5f, 5);
-        static const V2 AT[] = { { 0, 118 }, { -155, 0 }, { 0, -118 }, { 155, 0 } };
+        static const V2 AT[] = { { 0, 118 },{ -155, 0 },{ 0, -118 },{ 155, 0 } };
         for (int s = 0; s < 4; ++s) {
             int r = (s - v.me + 4) & 3; float sx = cx + AT[r].x - 71, sy = cy + AT[r].y - 30;
             bool ai = v.kind[s] == SEAT_AI;
@@ -2739,8 +2906,8 @@ struct App {
         else {
             static const char* const LV[] = { "Easy", "Medium", "Hard" };
             c.text(SLAB, 24, rx + 26, 182, "House rules", INK);
-            const std::pair<string, string> rows[] = { { "Computer players", LV[v.level] }, { "Lowest bid", std::to_string(v.rules.minBid) },
-                { "62 after a no trump is made", v.rules.sixtyTwo ? "Yes" : "No" }, { "Bid to go out", v.rules.bidToGoOut ? "Yes" : "No" } };
+            const std::pair<string, string> rows[] = { { "Computer players", LV[v.level] },{ "Lowest bid", std::to_string(v.rules.minBid) },{ "Cards to pass", std::to_string(v.rules.pass) },
+                { "62 after a no trump is made", v.rules.sixtyTwo ? "Yes" : "No" },{ "Bid to go out", v.rules.bidToGoOut ? "Yes" : "No" } };
             float y = 222; for (auto& [a, b] : rows) { c.text(SANS, 18, rx + 26, y, a, INK); c.text(SANS, 18, rx + 444, y, b, INK, RIGHT); y += 34; }
         }
         drawChat(rx + 26, 400, 418, 148, 5, true);
@@ -2748,12 +2915,13 @@ struct App {
         if (button(x, 586, 150, 42, mine ? "Close table" : "Leave", PLAIN)) leave();
     }
     void lobbyRules(float x, float y, float w) {
-        int mb = rules.minBid - 5, st = rules.sixtyTwo ? 0 : 1, gq = rules.bidToGoOut ? 0 : 1, lv = level, a = mb, b = st, d = gq, e = lv;
+        int mb = rules.minBid - 5, st = rules.sixtyTwo ? 0 : 1, gq = rules.bidToGoOut ? 0 : 1, lv = level, ps = rules.pass, a = mb, b = st, d = gq, e = lv, f = ps;
         choice(x, y, w, "Computers", "", { "Easy", "Medium", "Hard" }, lv);
-        choice(x, y + 50, w, "Lowest bid", "", { "5", "6", "7" }, mb);
-        choice(x, y + 100, w, "62 after a no trump", "", { "Yes", "No" }, st);
-        choice(x, y + 150, w, "Bid to go out", "", { "Yes", "No" }, gq);
-        if (mb != a || st != b || gq != d || lv != e) { rules.minBid = u8(mb + 5); rules.sixtyTwo = st == 0; rules.bidToGoOut = gq == 0; level = lv; client.config(rules, level); }
+        choice(x, y + 46, w, "Lowest bid", "", { "5", "6", "7" }, mb);
+        choice(x, y + 92, w, "Cards to pass", "", { "0", "1", "2" }, ps);
+        choice(x, y + 138, w, "62 after a no trump", "", { "Yes", "No" }, st);
+        choice(x, y + 184, w, "Bid to go out", "", { "Yes", "No" }, gq);
+        if (mb != a || st != b || gq != d || lv != e || ps != f) { rules.minBid = u8(mb + 5); rules.pass = u8(ps); rules.sixtyTwo = st == 0; rules.bidToGoOut = gq == 0; level = lv; client.config(rules, level); }
     }
     void drawChat(float x, float y, float w, float h, size_t maxLines, bool always) {
         double t = now();
@@ -2784,7 +2952,7 @@ struct App {
     }
     void plate(int seat) {
         int r = rel(seat); const View& v = shown;
-        bool turn = v.turn == seat && (v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY);
+        bool turn = v.phase == PH_PASS ? !v.passed[seat] : v.turn == seat && (v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY);
         string n = v.name[seat];
         string sub = r == 2 ? "partner" : "";
         if (v.kind[seat] == SEAT_AWAY) sub = "away";
@@ -2799,11 +2967,12 @@ struct App {
         c.box(x, y, w, h, 16, turn ? RED : INK);
         float e = c.text(SANS, 18, x + 13, y + 22, n, PAPER);
         if (!sub.empty()) c.text(SANS, 15, e + 9, y + 22, sub, fade(PAPER, 0.8f));
-        if ((v.phase == PH_BID || v.phase == PH_TRUMP) && v.bids[seat] != BID_NONE) {
-            string b = v.bids[seat] == BID_PASS ? "Pass" : bidName(v.bids[seat]);
+        const bool set = v.phase == PH_PASS && v.passed[seat];
+        if (set || ((v.phase == PH_BID || v.phase == PH_TRUMP) && v.bids[seat] != BID_NONE)) {
+            string b = set ? "Ready" : v.bids[seat] == BID_PASS ? "Pass" : bidName(v.bids[seat]);
             float bw = Canvas::width(SLAB, 24, b) + 28, bx = r == 2 ? x + w + 10 : r == 1 ? x : gl.vw - 20 - bw, byy = r == 2 ? y - 3 : y + 40;
             c.shadow(bx, byy + 2, bw, 38, 8, 5, fade(INK, 0.3f)); c.box(bx, byy, bw, 38, 8, PAPER);
-            c.text(SLAB, 24, bx + bw / 2, byy + 27, b, v.bids[seat] == BID_PASS ? GREY : INK, CENTRE);
+            c.text(SLAB, 24, bx + bw / 2, byy + 27, b, !set && v.bids[seat] == BID_PASS ? GREY : INK, CENTRE);
         }
     }
     void opponents(double t) {
@@ -2848,7 +3017,7 @@ struct App {
         c.text(SANS, 15, x + w - 14, y + h - 13, "hand " + std::to_string(v.handNo), GREY, RIGHT);
     }
     void contractCard() {
-        const View& v = shown; if (v.phase == PH_BID || (v.phase == PH_TRUMP && !v.contract)) return;
+        const View& v = shown; if (v.phase == PH_PASS || v.phase == PH_BID || (v.phase == PH_TRUMP && !v.contract)) return;
         float w = 226, x = gl.vw - 20 - w, y = 18; int us = teamOf(v.me), pts[2]; pointsSoFar(v, pts);
         paper(x, y, w, 132);
         c.text(SANS, 16, x + 14, y + 27, verb(v.bidder, "bid", "bid"), GREY);
@@ -2878,7 +3047,7 @@ struct App {
         const TrickInfo& t = tr.back();
         float w = 206, h = 226, bx = x - w, by = y - h - 12;
         paper(bx, by, w, h);
-        static const V2 AT[] = { { 0, 34 }, { -50, 0 }, { 0, -34 }, { 50, 0 } };
+        static const V2 AT[] = { { 0, 34 },{ -50, 0 },{ 0, -34 },{ 50, 0 } };
         for (int k = 0; k < 4; ++k) {
             int r = rel((t.leader + k) & 3); c.push(); c.move(bx + w / 2 + AT[r].x, by + 100 + AT[r].y); c.scale(0.6f, 0.6f);
             c.shadow(-CW / 2, -CH / 2 + 3, CW, CH, 9, 6, rgb(0x1A1408, 0.35f)); drawCardFace(c, t.card[k]); c.pop();
@@ -2892,14 +3061,13 @@ struct App {
     void setCoach(bool on) { coachOn = on; if (!on) coach.forget(); }
     const Advice* advice() {                                         // what to do now, once the coach has made up its mind
         const View& v = shown;
-        bool mine = v.turn == v.me && (v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY);
-        return coaching() && lesson < 0 && mine && sentBidSeq != int(v.seq) ? coach.ask(v) : nullptr;
+        return coaching() && lesson < 0 && v.myMove() && sentBidSeq != int(v.seq) ? coach.ask(v) : nullptr;
     }
     void point(float x, float y, float w, float h) {                 // a gold frame around the suggested button
         c.ring(x - 7, y - 7, w + 14, h + 14, 12, 4, fade(GOLD, 0.35f)); c.ring(x - 4, y - 4, w + 8, h + 8, 9, 3.5f, GOLD);
     }
     void coachPanel(const Advice* tip) {
-        const View& v = shown; const bool mine = v.turn == v.me && (v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY);
+        const View& v = shown; const bool mine = v.myMove();
         Advice told; if (tip) told = *tip; else if (mine) told.head = "Let me think..."; else told = narrate(v);
         const bool next = v.phase == PH_TRICK;
         const float x = gl.vw / 2 + 310, w = std::min(gl.vw - 78 - x, 320.f), y = 164, in = w - 32, most = seatSpot(3).y + 112 - y;
@@ -2992,6 +3160,27 @@ struct App {
             c.text(SANS, 17, bx + 56, by + 112, n, INK, CENTRE);
         }
     }
+    //  Choosing cards to pass. The cards themselves are picked from the hand below.
+    bool canPass() const { return shown.phase == PH_PASS && shown.myMove() && sentBidSeq != int(shown.seq); }
+    void choose(int id) {                                            // pick a card up or put it back; the oldest pick makes room
+        auto at = std::find(chosen.begin(), chosen.end(), id);
+        if (at != chosen.end()) { chosen.erase(at); return; }
+        if (chosen.size() >= shown.rules.pass) chosen.erase(chosen.begin());
+        chosen.push_back(id);
+    }
+    void passPanel() {
+        const View& v = shown; const V2 m = middle(); const float w = 480, h = 184, x = m.x - w / 2, y = m.y - h / 2;
+        const int need = v.rules.pass, more = need - int(chosen.size()); const string pal = v.name[partner(v.me)];
+        paper(x, y, w, h);
+        c.text(SLAB, 27, m.x, y + 42, "Pick " + count(need, "card") + " for " + pal, INK, CENTRE);
+        c.text(SANS, 17, m.x, y + 72, need == 1 ? "It goes face down. You get one back from " + pal : "They go face down. You get two back from " + pal, GREY, CENTRE);
+        c.text(SANS, 17, m.x, y + 95, "once everyone has passed. Then the bidding starts.", GREY, CENTRE);
+        const string label = more > 0 ? "Pick " + std::to_string(more) + (more < need ? " more" : "") : need == 1 ? "Pass this card" : "Pass these cards";
+        if (button(m.x - 110, y + h - 66, 220, 46, label, STRONG, more == 0) || (more == 0 && enterPressed())) {
+            u32 cards = 0; for (int id : chosen) cards |= bit(id);
+            client.pass(cards); sentBidSeq = int(v.seq); picked = -1;
+        }
+    }
     void handPanel() {
         const View& v = shown; const HandResult& r = v.history.back(); int us = teamOf(v.me), bt = teamOf(r.bidder); bool made = r.gain[bt] > 0, over_ = v.phase == PH_OVER;
         V2 m = middle(); float w = 580, h = 312, x = m.x - w / 2, y = m.y - h / 2 + 12;
@@ -3029,6 +3218,8 @@ struct App {
         if (canCoach() && keyPressed('C')) setCoach(!coachOn);
         const Advice* tip = t > dealt + 0.6 ? advice() : nullptr;
         const int hint = tip && v.phase == PH_PLAY ? tip->value : -1;
+        const u32 marks = hint >= 0 ? bit(hint) : tip && v.phase == PH_PASS ? u32(tip->value) : 0;      // framed in gold
+        const bool passing = canPass() && t > dealt + 0.6 && lesson < 0;
         if (host) host->slowDown(coaching());
         opponents(t);
         scoreSheet(); contractCard();
@@ -3037,18 +3228,18 @@ struct App {
         // trick
         auto tr = tricksOf(v);
         V2 m = middle();
-        static const V2 AT[] = { { 4, 70 }, { -92, 2 }, { -4, -70 }, { 92, -2 } };
+        static const V2 AT[] = { { 4, 70 },{ -92, 2 },{ -4, -70 },{ 92, -2 } };
         static const float TILT[] = { 0.02f, -0.05f, -0.03f, 0.05f };
         if (!tr.empty()) for (int k = 0; k < tr.back().n; ++k) { Sprite& s = card[tr.back().card[k]]; int r = rel((tr.back().leader + k) & 3); if (s.zone == Sprite::TRICK) s.aim(m.x + AT[r].x, m.y + AT[r].y, TILT[r], 0.94f); }
 
         // my hand
         vector<int> hand = sortedHand(v.hand);
         int n = int(hand.size()), led = v.nPlayed & 3 && v.phase == PH_PLAY ? suitOf(v.played[v.nPlayed & ~3]) : -1, hover = -1;
-        u32 legal = canPlay ? legalPlays(v.hand, led) : 0;
+        u32 legal = canPlay ? legalPlays(v.hand, led) : passing ? v.hand : 0;
         float gap = 84; V2 home = seatSpot(0);
         auto homeX = [&](int i) { return home.x + (float(i) - float(n - 1) / 2) * gap; };
         for (int i = 0; i < n; ++i) { float l = homeX(i) - CW / 2, w = i == n - 1 ? CW : gap; if (over(l, home.y - CH / 2 - 8, w, CH + 40)) hover = i; }
-        if (canPlay) {
+        if (canPlay || passing) {
             vector<int> ok; for (int x : hand) if (legal & bit(x)) ok.push_back(x);
             int at = -1; for (size_t i = 0; i < ok.size(); ++i) if (ok[i] == picked) at = int(i);
             int k = int(ok.size());
@@ -3056,30 +3247,40 @@ struct App {
             if (keyPressed(KEY_LEFT))  picked = ok[size_t(at < 0 ? k - 1 : (at + k - 1) % k)];
             if (hover >= 0) picked = -1;
         }
+        u32 out = v.phase == PH_PASS ? v.gave : 0;                   // cards on their way to my partner
+        if (v.phase == PH_PASS && !out) for (int id : chosen) out |= bit(id);
+        const u32 fresh = out | (v.phase == PH_BID || v.phase == PH_TRUMP ? v.got : 0);
         int send = -1;
         for (int i = 0; i < n; ++i) {
             Sprite& s = card[hand[size_t(i)]]; float o = float(i) - float(n - 1) / 2;
             bool ok = legal & bit(hand[size_t(i)]), up = ok && (hover == i || picked == hand[size_t(i)]);
             if (hint >= 0 && hover < 0 && picked < 0 && hand[size_t(i)] == hint) up = true;
-            s.aim(homeX(i), home.y + o * o * 1.3f - (up ? 22.f : 0.f), o * 0.022f, 1);
+            s.aim(homeX(i), home.y + o * o * 1.3f - (out & bit(hand[size_t(i)]) ? 30.f : up ? (passing ? 10.f : 22.f) : 0.f), o * 0.022f, 1);
             float l = homeX(i) - CW / 2, w = i == n - 1 ? CW : gap;
             if (ok && clicked(l, home.y - CH / 2 - 8, w, CH + 40)) send = hand[size_t(i)];
         }
         if (canPlay && picked >= 0 && (enterPressed() || keyPressed(' '))) send = picked;
+        if (passing) {
+            if (send < 0 && picked >= 0 && (keyPressed(' ') || (chosen.size() < v.rules.pass && enterPressed()))) send = picked;
+            if (send >= 0) choose(send);
+            send = -1;
+        }
         if (send >= 0 && sentBidSeq != int(v.seq)) { sentBidSeq = int(v.seq); client.play(send); }
 
         for (auto& s : card) s.step(dt, t);
         vector<int> order; for (int i = 0; i < 32; ++i) if (card[i].zone == Sprite::TRICK || card[i].zone == Sprite::GONE) order.push_back(i);
         std::sort(order.begin(), order.end(), [&](int a, int b) { return card[a].order < card[b].order; });
         for (int i : order) card[i].draw(c, i, 0, 0.3f);
-        for (int i = 0; i < n; ++i) { int id = hand[size_t(i)]; bool ok = legal & bit(id); if (t >= card[id].wait) card[id].draw(c, id, canPlay && !ok ? 0.42f : 0.f, ok && (hover == i || picked == id) ? 1.f : 0.f, id == hint); }
+        for (int i = 0; i < n; ++i) { int id = hand[size_t(i)]; bool ok = legal & bit(id); if (t >= card[id].wait) card[id].draw(c, id, canPlay && !ok ? 0.42f : 0.f, ok && (hover == i || picked == id) ? 1.f : 0.f, (marks & bit(id)) != 0, (fresh & bit(id)) != 0); }
 
         string say = caption; bool mineNow = false;
         if (say.empty()) {
             if (v.phase == PH_PLAY) { mineNow = myTurn; say = myTurn ? (led < 0 ? "Your lead" : "Your turn") : "Waiting for " + v.name[v.turn]; }
+            else if (v.phase == PH_PASS && !v.myMove()) say = "Waiting for everyone to pass";
             else if (v.phase == PH_BID && !myTurn) say = "Waiting for " + v.name[v.turn] + " to bid";
             else if (v.phase == PH_TRUMP && !myTurn) say = v.name[v.turn] + " is naming trump";
         }
+        if (t < giftUntil && v.got && v.phase == PH_BID) say = v.name[partner(v.me)] + " passed you " + cardList(v.got) + (myTurn ? ". Your bid" : "");
         if (!say.empty()) {
             float w = Canvas::width(SANS, 18, say) + 32, y = home.y - CH / 2 - 52;
             c.shadow(home.x - w / 2, y + 2, w, 32, 16, 5, fade(INK, 0.3f)); c.box(home.x - w / 2, y, w, 32, 16, mineNow ? RED : PAPER);
@@ -3093,6 +3294,7 @@ struct App {
         if (coaching() && lesson < 0 && t > dealt + 0.6) coachPanel(tip);
         if (v.phase == PH_BID && myTurn && settled && lesson < 0) bidPanel(tip);
         if (v.phase == PH_TRUMP && myTurn) trumpPanel(tip);
+        if (passing) passPanel();
         if (v.phase == PH_HAND || v.phase == PH_OVER) handPanel();
     }
     void veil() { c.box(0, 0, gl.vw, gl.vh, 0, rgb(0x1A1611, 0.5f)); }
@@ -3262,6 +3464,27 @@ static int selfTest() {
         v.dealer = 0; v.bids[0] = BID_NONE; v.bids[1] = 15; v.bids[2] = 0; bool c = !v.legalBid(15) && v.legalBid(16);
         check(a && b && c, "dealer may equal the bid, must bid if all pass; others must go higher");
     }
+    std::printf("Passing\n");
+    {
+        std::mt19937_64 r(11); bool ok = true, open = true, strict = true;
+        for (int k = 0; k < 200; ++k) {
+            const int n = k % 3; Game g(r()); g.v.rules.pass = u8(n); g.start();
+            if (!n) { open &= g.v.phase == PH_BID; continue; }
+            open &= g.v.phase == PH_PASS;
+            u32 before[4], gave[4]; for (int s = 0; s < 4; ++s) before[s] = g.hands[s];
+            const u32 seq = g.v.seq;
+            for (int i = 0; i < 4; ++i) {
+                const int s = (i + k) & 3; auto all = passChoices(before[s], n); gave[s] = all[r() % all.size()];
+                strict &= !g.pass(s, 0) && !g.pass(s, before[(s + 1) & 3] & (0u - before[(s + 1) & 3])) && !g.pass(s, before[s]) && !g.bid(s, 14) && !g.play(s, lowBit(before[s]));
+                strict &= g.pass(s, gave[s]) && (i == 3 || (!g.pass(s, gave[s]) && g.v.seq == seq && !g.viewFor(partner(s)).got && g.hands[s] == before[s]));
+            }
+            open &= g.v.phase == PH_BID && g.v.turn == ((g.v.dealer + 1) & 3);
+            for (int s = 0; s < 4; ++s) { const int p = partner(s); ok &= g.hands[s] == ((before[s] & ~gave[s]) | gave[p]) && bits(g.hands[s]) == 8 && g.viewFor(s).got == gave[p] && g.viewFor(s).gave == gave[s]; }
+        }
+        check(open, "passing comes before the bidding, and not at all when it is set to 0");
+        check(strict, "only the right number of your own cards, once, and nothing is shown early");
+        check(ok, "partners end up with each other's cards");
+    }
     std::printf("Computer players\n");
     {
         std::mt19937_64 r(7); Solver s; bool same = true;
@@ -3273,12 +3496,12 @@ static int selfTest() {
         check(same, "fast solver agrees with exhaustive search on 400 endings");
         Brain b(3); int wins = 0, games = 12; bool legal = true, finished = true;
         for (int k = 0; k < games && legal; ++k) {
-            Game g(1000 + u64(k / 2)); g.start(); int guard = 0;
+            Game g(1000 + u64(k / 2)); g.v.rules.pass = u8(k / 2 % 3); g.start(); int guard = 0;
             while (g.v.phase != PH_OVER && legal && ++guard < 20000) {
                 if (g.v.phase == PH_TRICK) { g.gatherTrick(); continue; }
                 if (g.v.phase == PH_HAND) { g.nextHand(); continue; }
-                int seat = g.v.turn, x = b.decide(g.viewFor(seat), teamOf(seat) == (k & 1) ? 1 : 0).value;
-                legal = g.v.phase == PH_BID ? g.bid(seat, x) : g.v.phase == PH_TRUMP ? g.chooseTrump(seat, x) : g.play(seat, x);
+                int seat = g.waitingOn(), x = b.decide(g.viewFor(seat), teamOf(seat) == (k & 1) ? 1 : 0).value;
+                legal = g.act(seat, x);
             }
             finished &= g.v.phase == PH_OVER; wins += g.v.winner == (k & 1);
         }
@@ -3289,12 +3512,12 @@ static int selfTest() {
     std::printf("Coach\n");
     {
         std::mt19937_64 q(21); Brain b(4); b.teach = true; bool legal = true, full = true, honest = true; int claims = 0;
-        for (int k = 0; k < 12 && legal; ++k) {
-            Game g(q()); g.start(); for (int i = 0; i < 4; ++i) g.v.name[i] = AI_NAMES[i];
+        for (int k = 0; k < 18 && legal; ++k) {
+            Game g(q()); g.v.rules.pass = u8(k / 3 % 3); g.start(); for (int i = 0; i < 4; ++i) g.v.name[i] = AI_NAMES[i];
             while (legal && g.v.phase != PH_HAND && g.v.phase != PH_OVER) {
-                for (int s = 0; s < 4; ++s) if (s != g.v.turn || g.v.phase == PH_TRICK) { Advice n = narrate(g.viewFor(s)); full &= !n.head.empty() && !n.body.empty(); }
+                for (int s = 0; s < 4; ++s) if (s != g.waitingOn() || g.v.phase == PH_TRICK) { Advice n = narrate(g.viewFor(s)); full &= !n.head.empty() && !n.body.empty(); }
                 if (g.v.phase == PH_TRICK) { g.gatherTrick(); continue; }
-                const int seat = g.v.turn; const View v = g.viewFor(seat);
+                const int seat = g.waitingOn(); const View v = g.viewFor(seat);
                 const Advice o = advise(v, b.decide(v, k % 3 ? 0 : 1)); full &= !o.head.empty() && !o.body.empty();
                 if (v.phase == PH_PLAY) {                            // hold "can't be beaten" against the real cards
                     string all; for (auto& x : o.body) all += x;
@@ -3309,7 +3532,7 @@ static int selfTest() {
                         }
                     }
                 }
-                legal = g.v.phase == PH_BID ? g.bid(seat, o.value) : g.v.phase == PH_TRUMP ? g.chooseTrump(seat, o.value) : g.play(seat, o.value);
+                legal = g.act(seat, o.value);
             }
         }
         check(legal, "the coach only suggests legal bids and plays");
@@ -3319,7 +3542,7 @@ static int selfTest() {
     std::printf("Network\n");
     {
         PACE = 0; netStart();
-        Host h; Rules r; h.configure(r, 0);
+        Host h; Rules r; r.pass = 2; h.configure(r, 0);
         bool up = h.open(15253); check(up, "host opens a port");
         if (!up) return 1;
         Brain b(9);
@@ -3338,12 +3561,11 @@ static int selfTest() {
                 for (P& x : p) {
                     x.c.update(); const View& v = x.c.v;
                     if (!x.c.haveView || !x.c.conn) continue;
-                    if (v.phase != PH_LOBBY && v.hand != h.peek().hands[v.me] && v.seq == h.peek().v.seq) x.leak = true;
+                    if (v.phase != PH_LOBBY && (v.hand != h.peek().hands[v.me] || (v.gave & ~h.peek().given[v.me]) || v.got != h.peek().received[v.me]) && v.seq == h.peek().v.seq) x.leak = true;
                     if (v.phase == PH_HAND && !v.ready[v.me]) x.c.ready();
-                    bool act = v.phase == PH_BID || v.phase == PH_TRUMP || v.phase == PH_PLAY;
-                    if (act && v.turn == v.me && x.acted != v.seq) {
+                    if (v.myMove() && x.acted != v.seq) {
                         x.acted = v.seq; int k = b.decide(v, 0).value;
-                        if (v.phase == PH_BID) x.c.bid(k); else if (v.phase == PH_TRUMP) x.c.trump(k); else { x.c.play(k); x.c.play(k); }
+                        if (v.phase == PH_BID) x.c.bid(k); else if (v.phase == PH_TRUMP) x.c.trump(k); else if (v.phase == PH_PASS) x.c.pass(u32(k)); else { x.c.play(k); x.c.play(k); }
                     }
                 }
                 if (until()) return true;
@@ -3402,7 +3624,7 @@ static void smoothSwaps() {                                          // wait for
 }
 
 int main(int argc, char** argv) {
-    string name, join; bool solo = false, tutorial = false, hosting = false, full = false; int port = DEFAULT_PORT, w = 1280, h = 720;
+    string name, join; int pass = 0; bool solo = false, tutorial = false, hosting = false, full = false; int port = DEFAULT_PORT, w = 1280, h = 720;
     for (int i = 1; i < argc; ++i) {
         string a = argv[i]; auto next = [&]() -> string { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--selftest") return selfTest();
@@ -3412,10 +3634,11 @@ int main(int argc, char** argv) {
         else if (a == "--join") join = next();
         else if (a == "--name") name = next();
         else if (a == "--port") { int p = atoi(next().c_str()); if (p > 0 && p < 65530) port = p; }
+        else if (a == "--pass") pass = std::clamp(atoi(next().c_str()), 0, PASS_MAX);
         else if (a == "--size") { int x = 0, y = 0; if (std::sscanf(next().c_str(), "%dx%d", &x, &y) == 2 && x >= 320 && y >= 200) { w = x; h = y; } }
         else if (a == "--fullscreen") full = true;
         else if (a == "--help" || a == "-h") {
-            std::puts("Three-Spot [--solo | --tutorial | --host | --join address[:port]] [--name NAME] [--port N] [--size WxH] [--fullscreen] [--selftest]");
+            std::puts("Three-Spot [--solo | --tutorial | --host | --join address[:port]] [--name NAME] [--port N] [--pass 0-2] [--size WxH] [--fullscreen] [--selftest]");
             return 0;
         }
     }
@@ -3445,7 +3668,7 @@ int main(int argc, char** argv) {
     const char* user = std::getenv("USER"); if (!user) user = std::getenv("USERNAME");
     string n = cleanText(!name.empty() ? name : user ? user : "", NAME_MAX_LEN);
     if (!n.empty()) { n[0] = char(std::toupper(u8(n[0]))); app->name = n; }
-    app->port = port;
+    app->port = port; app->rules.pass = u8(pass);
     app->gl.init();
     app->gl.resize(glutGet(GLUT_WINDOW_WIDTH), glutGet(GLUT_WINDOW_HEIGHT));
     smoothSwaps();
