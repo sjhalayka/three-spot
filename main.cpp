@@ -2853,7 +2853,7 @@ struct App {
     }
     void drawRules() {
         float x = gl.vw / 2 - 480;
-        if (link(x, 24, "Back")) { screen = back; return; }
+        link(x, 24, "Back");                                         // a click anywhere goes back; see below
         c.text(SLAB, 42, x, 96, "How to play", INK);
         paper(x, 114, 960, 574);
         struct P { const char* head; string body; };
@@ -2870,6 +2870,7 @@ struct App {
             { "Keys", "Left and right pick a card, Enter plays it. T to talk, L for the last trick, C for the coach when you play the computer, F for full screen, Esc for the menu." } };
         float y = 156; for (auto& p : left) { c.text(SLAB, 23, x + 36, y, p.head, RED); y = c.para(SANS, 17, x + 36, y + 27, 424, p.body, INK, 1.42f) + 22; }
         y = 156;       for (auto& p : right) { c.text(SLAB, 23, x + 500, y, p.head, RED); y = c.para(SANS, 17, x + 500, y + 27, 424, p.body, INK, 1.42f) + 18; }
+        if (released) screen = back;
     }
 
     void drawLobby() {
