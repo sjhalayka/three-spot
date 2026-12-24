@@ -313,6 +313,7 @@ const gfx = (() => {
     gl.disable(gl.BLEND);
   }
   return {
+    scene: 0,                                         // what the program last drew: 0 title, 1 table, 2 setup, 3 how to play
     open() {
       gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "low-power" });
       if (!gl) return false;
@@ -324,7 +325,7 @@ const gfx = (() => {
       art = { lines: new Float32Array(mem.buffer, lines, nLines * 4).slice(), spans: new Uint32Array(mem.buffer, spans, nSpans * 2).slice(), stitch: bytes(st, w * h).slice(), w, h };
       build();
     },
-    needBackdrop(scene, w, h, scale) { return gl.isContextLost() || backKey === [scene, w, h, scale].join() ? 0 : (this.want = [scene, w, h, scale].join(), 1); },
+    needBackdrop(scene, w, h, scale) { this.scene = scene; return gl.isContextLost() || backKey === [scene, w, h, scale].join() ? 0 : (this.want = [scene, w, h, scale].join(), 1); },
     makeBackdrop(p, n, vw, vh, scale) {
       const W = canvas.width, H = canvas.height;
       if (back) { gl.deleteTexture(back); gl.deleteFramebuffer(backFbo); }
@@ -546,20 +547,24 @@ function size() {                                     // canvas pixels follow th
 }
 
 function listen() {
-  let touch = false;
+  const RULES = 3;                                    // the How to play screen, as in gfx.scene
+  let touch = false, leaving = false;                 // leaving: this press began on How to play, so its release closes it
   const send = (kind, e) => { const r = canvas.getBoundingClientRect(); wasm.app_pointer(kind, (e.clientX - r.left) * canvas.width / r.width, (e.clientY - r.top) * canvas.height / r.height); };
   canvas.addEventListener("pointerdown", e => {
     if (e.button || !e.isPrimary) return;
-    e.preventDefault(); canvas.setPointerCapture(e.pointerId); touch = e.pointerType !== "mouse"; send(1, e); wasm.app_tick(1, 1);
+    e.preventDefault(); canvas.setPointerCapture(e.pointerId); touch = e.pointerType !== "mouse";
+    leaving = gfx.scene === RULES; if (leaving) return;
+    send(1, e); wasm.app_tick(1, 1);
   });
   canvas.addEventListener("pointermove", e => { if (e.isPrimary) send(0, e); });
   canvas.addEventListener("pointerup", e => {
     if (e.button || !e.isPrimary) return;
-    send(2, e); draw(true);                           // now, so a phone still sees this as the tap that opens its keyboard
+    if (leaving) { leaving = false; wasm.app_key(27); } else send(2, e);   // Escape goes back to wherever it was opened from
+    draw(true);                           // now, so a phone still sees this as the tap that opens its keyboard
     if (wasm.app_typing()) { typing.value = "\u00a0"; typing.focus({ preventScroll: true }); } else typing.blur();
     if (touch) wasm.app_pointer(3, 0, 0);             // a finger doesn't hover
   });
-  canvas.addEventListener("pointercancel", () => wasm.app_pointer(3, 0, 0));
+  canvas.addEventListener("pointercancel", () => { leaving = false; wasm.app_pointer(3, 0, 0); });
   canvas.addEventListener("pointerleave", e => { if (!e.buttons) wasm.app_pointer(3, 0, 0); });
 
   const type = s => { for (const c of s) { const k = c.charCodeAt(0); if (k >= 32 && k < 127) wasm.app_key(k); } };
