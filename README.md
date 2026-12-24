@@ -1,6 +1,8 @@
 Three-Spot card game.
 
-Compiles using Visual Studio.
+C++ compiles using Visual Studio. Up to 4 human players per game.
+
+HTML/JavaScript runs on most browsers. Only one human player per game.
 
 <img width="1024" height="575" alt="image" src="https://github.com/user-attachments/assets/53999e54-202d-4336-99e2-3f3e62d00a95" />
 
