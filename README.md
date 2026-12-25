@@ -1,6 +1,6 @@
 Three-Spot card game.
 
-C++ compiles using Visual Studio. Up to 4 human players per game over the network,
+C++ compiles using Visual Studio. Up to 4 human players per game over the network.
 
 HTML/JavaScript runs on most browsers. Only one human player per game, no network.
 
